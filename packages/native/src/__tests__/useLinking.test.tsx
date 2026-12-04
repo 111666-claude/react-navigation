@@ -416,3 +416,265 @@ test("doesn't show fallback for synchronous initial URL", async () => {
     params: { user: 'jane' },
   });
 });
+
+test('ignores duplicate deliveries of the same link', async () => {
+  const Stack = createStackNavigator();
+
+  let listener: ((event: { url: string }) => void) | undefined;
+
+  jest.mocked(Linking.addEventListener).mockImplementation((_, callback) => {
+    listener = callback;
+
+    return { remove: () => {} };
+  });
+
+  const navigation = createNavigationContainerRef<ParamListBase>();
+
+  await render(
+    <NavigationContainer
+      ref={navigation}
+      linking={{
+        config: {
+          screens: {
+            Home: '',
+            Profile: 'profile/:user',
+          },
+        },
+      }}
+    >
+      <Stack.Navigator>
+        <Stack.Screen name="Home" component={TestScreen} />
+        <Stack.Screen name="Profile" component={TestScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Home'));
+
+  await act(() => {
+    listener?.({ url: 'example://profile/jane' });
+  });
+
+  expect(navigation.getRootState()?.routes).toHaveLength(2);
+  expect(navigation.getCurrentRoute()?.name).toBe('Profile');
+
+  await act(() => {
+    listener?.({ url: 'example://profile/jane' });
+  });
+
+  // The duplicate link must not push a second Profile route onto the stack.
+  expect(navigation.getRootState()?.routes).toHaveLength(2);
+  expect(navigation.getCurrentRoute()?.name).toBe('Profile');
+
+  // A different link still navigates normally.
+  await act(() => {
+    listener?.({ url: 'example://profile/john' });
+  });
+
+  expect(navigation.getCurrentRoute()?.params).toEqual({ user: 'john' });
+});
+
+test('does not redispatch the cold-start URL when it is re-delivered', async () => {
+  const Stack = createStackNavigator();
+
+  let listener: ((event: { url: string }) => void) | undefined;
+
+  jest
+    .mocked(Linking.getInitialURL)
+    .mockResolvedValue('example://profile/jane');
+  jest.mocked(Linking.addEventListener).mockImplementation((_, callback) => {
+    listener = callback;
+
+    return { remove: () => {} };
+  });
+
+  const navigation = createNavigationContainerRef<ParamListBase>();
+
+  await render(
+    <NavigationContainer
+      ref={navigation}
+      linking={{
+        config: {
+          screens: {
+            Home: '',
+            Profile: 'profile/:user',
+          },
+        },
+      }}
+    >
+      <Stack.Navigator>
+        <Stack.Screen name="Home" component={TestScreen} />
+        <Stack.Screen name="Profile" component={TestScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+
+  await waitFor(() =>
+    expect(navigation.getCurrentRoute()?.name).toBe('Profile')
+  );
+
+  await act(() => {
+    listener?.({ url: 'example://profile/jane' });
+  });
+
+  expect(navigation.getRootState()?.routes).toHaveLength(1);
+});
+
+test('resets to the home route when a runtime link is unregistered', async () => {
+  const Stack = createStackNavigator();
+
+  let listener: ((event: { url: string }) => void) | undefined;
+
+  jest.mocked(Linking.addEventListener).mockImplementation((_, callback) => {
+    listener = callback;
+
+    return { remove: () => {} };
+  });
+
+  const navigation = createNavigationContainerRef<ParamListBase>();
+
+  await render(
+    <NavigationContainer
+      ref={navigation}
+      linking={{
+        config: {
+          screens: {
+            Home: '',
+            Profile: 'profile/:user',
+          },
+        },
+        getStateFromPath: (path) => {
+          if (path.includes('ghost')) {
+            return { routes: [{ name: 'Ghost' }] };
+          }
+
+          return undefined;
+        },
+      }}
+    >
+      <Stack.Navigator>
+        <Stack.Screen name="Home" component={TestScreen} />
+        <Stack.Screen name="Profile" component={TestScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Home'));
+
+  await act(() => {
+    navigation.navigate('Profile', { user: 'jane' });
+  });
+
+  expect(navigation.getCurrentRoute()?.name).toBe('Profile');
+  expect(navigation.getRootState()?.routes).toHaveLength(2);
+
+  await act(() => {
+    listener?.({ url: 'example://ghost' });
+  });
+
+  // The unregistered link resets the tree to a single home route,
+  // rather than leaving the stack on Profile or partially rehydrating.
+  expect(navigation.getCurrentRoute()?.name).toBe('Home');
+  expect(navigation.getRootState()?.routes).toHaveLength(1);
+});
+
+test('resets to the home route when a runtime link cannot be parsed', async () => {
+  const Stack = createStackNavigator();
+
+  let listener: ((event: { url: string }) => void) | undefined;
+
+  jest.mocked(Linking.addEventListener).mockImplementation((_, callback) => {
+    listener = callback;
+
+    return { remove: () => {} };
+  });
+
+  const navigation = createNavigationContainerRef<ParamListBase>();
+
+  await render(
+    <NavigationContainer
+      ref={navigation}
+      linking={{
+        prefixes: ['example://'],
+        config: {
+          screens: {
+            Home: '',
+            Profile: 'profile/:user',
+          },
+        },
+      }}
+    >
+      <Stack.Navigator>
+        <Stack.Screen name="Home" component={TestScreen} />
+        <Stack.Screen name="Profile" component={TestScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Home'));
+
+  await act(() => {
+    navigation.navigate('Profile', { user: 'jane' });
+  });
+
+  expect(navigation.getCurrentRoute()?.name).toBe('Profile');
+
+  await act(() => {
+    listener?.({ url: 'example://this-path-is-not-configured' });
+  });
+
+  // The unparseable link resets the tree to a single home route.
+  expect(navigation.getCurrentRoute()?.name).toBe('Home');
+  expect(navigation.getRootState()?.routes).toHaveLength(1);
+});
+
+test('ignores links rejected by the filter instead of resetting', async () => {
+  const Stack = createStackNavigator();
+
+  let listener: ((event: { url: string }) => void) | undefined;
+
+  jest.mocked(Linking.addEventListener).mockImplementation((_, callback) => {
+    listener = callback;
+
+    return { remove: () => {} };
+  });
+
+  const navigation = createNavigationContainerRef<ParamListBase>();
+
+  await render(
+    <NavigationContainer
+      ref={navigation}
+      linking={{
+        prefixes: ['example://'],
+        filter: (url) => !url.includes('auth'),
+        config: {
+          screens: {
+            Home: '',
+            Profile: 'profile/:user',
+          },
+        },
+      }}
+    >
+      <Stack.Navigator>
+        <Stack.Screen name="Home" component={TestScreen} />
+        <Stack.Screen name="Profile" component={TestScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+
+  await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Home'));
+
+  await act(() => {
+    navigation.navigate('Profile', { user: 'jane' });
+  });
+
+  expect(navigation.getCurrentRoute()?.name).toBe('Profile');
+
+  await act(() => {
+    listener?.({ url: 'example://auth/callback' });
+  });
+
+  // Filtered-out URLs are ignored; the previous screen must remain in place.
+  expect(navigation.getCurrentRoute()?.name).toBe('Profile');
+  expect(navigation.getRootState()?.routes).toHaveLength(2);
+});

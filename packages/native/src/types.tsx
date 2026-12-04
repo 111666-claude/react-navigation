@@ -246,6 +246,44 @@ export type Persistor = {
   stringify?: (state: NavigationState | undefined) => string | undefined;
   /**
    * Optional callback to parse the serialized navigation state.
+   *
+   * The parsed value can be either a bare navigation state or an envelope
+   * of `{ version, state }` when persistence is versioned.
    */
-  parse?: (state: string | undefined) => InitialState | undefined;
+  parse?: (
+    state: string | undefined
+  ) => InitialState | PersistedNavigationState | undefined;
+  /**
+   * Version of the persistence format understood by the current client.
+   *
+   * Restored data carrying a higher version is considered written by a newer
+   * client and is discarded in favor of the default initial state, instead of
+   * being migrated partially. This lets old and new clients coexist safely.
+   *
+   * Bare navigation states without a version are treated as version `0`.
+   */
+  version?: number | undefined;
+  /**
+   * Optional callback to migrate a restored navigation state from an older
+   * version to the format expected by the current client.
+   *
+   * It receives the parsed state and the version it was stored with
+   * (`0` for unversioned legacy data). Returning the migrated state commits
+   * the migration; throwing or returning `undefined` rejects the persisted
+   * data and falls back to the default initial state, so an unsafe
+   * conversion never results in a partially hydrated navigation tree.
+   */
+  migrate?: (state: InitialState, version: number) => InitialState | undefined;
+};
+
+/**
+ * Versioned envelope for persisted navigation state.
+ *
+ * Apps that version their persistence payload can return this from the
+ * persistor's `parse` callback. The `version` is compared against
+ * `Persistor.version` before `Persistor.migrate` runs.
+ */
+export type PersistedNavigationState = {
+  version: number;
+  state: InitialState;
 };

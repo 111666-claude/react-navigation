@@ -11,6 +11,7 @@ import * as React from 'react';
 import { Linking, Platform } from 'react-native';
 
 import { getStateFromHref } from './getStateFromHref';
+import { getHomeState, INVALID_LINK, isStateRecoverable } from './hydration';
 import type { LinkingOptions } from './types';
 import type { Thenable } from './useThenable';
 
@@ -121,7 +122,7 @@ export function useLinking<ParamList extends ParamListBase>(
       }
 
       try {
-        return getStateFromHref(
+        const state = getStateFromHref(
           url,
           {
             prefixes: prefixesRef.current,
@@ -131,35 +132,56 @@ export function useLinking<ParamList extends ParamListBase>(
           },
           previous
         );
+
+        // A URL that belongs to the app but resolves to no navigation state
+        // is an invalid link, distinct from the absence of a URL.
+        return state ?? INVALID_LINK;
       } catch (e) {
+        // The URL was filtered out, didn't match any prefix, or is otherwise
+        // not meant for this app. Preserve the previous behavior of ignoring
+        // it rather than resetting the navigation tree.
         return undefined;
       }
     },
     []
   );
 
+  const lastHandledURLRef = React.useRef<string | undefined>(undefined);
+
   const getInitialState = React.useCallback(() => {
-    let state: PartialState<NavigationState> | undefined;
+    let state: PartialState<NavigationState> | typeof INVALID_LINK | undefined;
 
     if (enabledRef.current) {
       const url = getInitialURLRef.current();
 
-      if (url != null) {
-        if (typeof url !== 'string') {
-          return url.then((url) => {
-            const state = getStateFromURL(url, undefined);
+      if (url != null && typeof url !== 'string') {
+        return url.then((resolvedURL) => {
+          const nextState = getStateFromURL(resolvedURL, undefined);
 
-            return state;
-          });
-        }
+          if (resolvedURL != null) {
+            // Remember the cold-start URL so a re-delivery of the same
+            // link (e.g. on resume) doesn't dispatch it again.
+            lastHandledURLRef.current = resolvedURL;
+          }
+
+          return nextState;
+        });
       }
 
       state = getStateFromURL(url, undefined);
+
+      if (url != null) {
+        lastHandledURLRef.current = url;
+      }
     }
 
-    const thenable: Thenable<PartialState<NavigationState> | undefined> = {
+    const thenable: Thenable<
+      PartialState<NavigationState> | typeof INVALID_LINK | undefined
+    > = {
       then(
-        onfulfilled?: (state: PartialState<NavigationState> | undefined) => void
+        onfulfilled?: (
+          state: PartialState<NavigationState> | typeof INVALID_LINK | undefined
+        ) => void
       ) {
         return Promise.resolve(onfulfilled ? onfulfilled(state) : state);
       },
@@ -176,21 +198,73 @@ export function useLinking<ParamList extends ParamListBase>(
         return;
       }
 
+      // Ignore duplicate deliveries of the same link. The OS and some
+      // wrappers can emit the URL more than once (e.g. cold-start URL
+      // re-delivered on resume), and re-dispatching it would push the
+      // target screens a second time.
+      if (lastHandledURLRef.current === url) {
+        return;
+      }
+
       const rootState = navigation.getRootState();
 
-      const state = getStateFromURL(url, rootState);
+      const parsedState = getStateFromURL(url, rootState);
 
       REACT_NAVIGATION_DEVTOOLS.get(navigation)?.listeners.forEach(
         (listener) => {
           listener({
             type: 'link',
             url,
-            state,
+            state: parsedState === INVALID_LINK ? undefined : parsedState,
           });
         }
       );
 
+      if (parsedState === INVALID_LINK) {
+        // The URL couldn't be parsed at all. Reset to an explicit home
+        // state instead of leaving the previous navigation tree in place
+        // while the app was asked to open an unhandled link.
+        lastHandledURLRef.current = url;
+
+        const homeState = getHomeState(configRef.current);
+
+        if (homeState !== undefined) {
+          navigation.resetRoot(homeState);
+        }
+
+        return;
+      }
+
+      const state = parsedState;
+
       if (state) {
+        // Validate against the routes actually mounted in the navigation
+        // tree rather than the linking config, so custom parsers aren't
+        // rejected for names they resolve legitimately.
+        const knownRouteNames = new Set(rootState?.routeNames ?? []);
+        if (
+          knownRouteNames.size > 0 &&
+          !isStateRecoverable(state, knownRouteNames, {
+            linkTargetOnly: true,
+          })
+        ) {
+          // The link resolves to screens not registered in the current
+          // configuration. Reset to an explicit home state instead of
+          // dispatching a partial action against the current tree.
+          const homeState = getHomeState(configRef.current);
+
+          if (homeState !== undefined) {
+            lastHandledURLRef.current = url;
+            navigation.resetRoot(homeState);
+
+            return;
+          }
+
+          return;
+        }
+
+        lastHandledURLRef.current = url;
+
         const action = getActionFromStateRef.current(state, configRef.current);
 
         if (action !== undefined) {

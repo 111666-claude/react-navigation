@@ -18,6 +18,7 @@ import warnOnce from 'warn-once';
 import { checkSerializable } from './checkSerializable';
 import { DEFAULT_DIRECTION, IS_NATIVE } from './constants';
 import { getStateBreadcrumb } from './getStateBreadcrumb';
+import { type HydrationFailureReason, resolveInitialState } from './hydration';
 import { LinkingContext } from './LinkingContext';
 import { LocaleDirContext } from './LocaleDirContext';
 import { LightTheme } from './theming/LightTheme';
@@ -25,6 +26,7 @@ import type {
   DocumentTitleOptions,
   LinkingOptions,
   LocaleDirection,
+  PersistedNavigationState,
   Persistor,
 } from './types';
 import { useBackButton } from './useBackButton';
@@ -107,6 +109,27 @@ type Props<ParamList extends {}> = NavigationContainerProps & {
    */
   fallback?: React.ReactElement | null | undefined;
   /**
+   * Screen name to reset to when the initial deep link or persisted state
+   * cannot be safely recovered.
+   *
+   * By default the container falls back to the linking config's
+   * `initialRouteName`, or the first screen declared in the config.
+   * The fallback is applied as a complete state, never as a partial merge.
+   */
+  fallbackRouteName?: string | undefined;
+  /**
+   * Callback invoked when the initial deep link or persisted state is
+   * rejected during hydration and the container degrades to the fallback
+   * route instead.
+   *
+   * Receives the reason (`'invalid-link'`, `'unsupported-version'`,
+   * `'migration-failed'` or `'unrecoverable-state'`) and, when available,
+   * the underlying error.
+   */
+  onHydrationFailure?:
+    | ((reason: HydrationFailureReason, cause?: unknown) => void)
+    | undefined;
+  /**
    * Options to configure the document title on Web.
    *
    * Updating document title is handled by default,
@@ -130,6 +153,17 @@ const PERSIST_STATE_ERROR = 'Failed to persist the navigation state.';
 const STRINGIFY_STATE_ERROR =
   'Failed to stringify the navigation state. The state will not be persisted.';
 
+const HYDRATION_FAILURE_MESSAGES: Record<HydrationFailureReason, string> = {
+  'invalid-link':
+    'Failed to handle the initial link. The URL is invalid or points to screens not registered in the current navigation configuration. Falling back to the initial route.',
+  'unsupported-version':
+    'The persisted navigation state was written by a newer version of the app and cannot be migrated. Falling back to the initial route.',
+  'migration-failed':
+    'Failed to migrate the persisted navigation state. Falling back to the initial route.',
+  'unrecoverable-state':
+    'The restored navigation state references screens not registered in the current navigation configuration. Falling back to the initial route.',
+};
+
 /**
  * Container component that manages the navigation state.
  *
@@ -141,6 +175,8 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
   linking,
   persistor,
   fallback = null,
+  fallbackRouteName,
+  onHydrationFailure,
   documentTitle,
   onStateChange,
   ref,
@@ -156,6 +192,7 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
       return {
         options: {
           enabled: false,
+          config: undefined,
         },
       };
     }
@@ -206,8 +243,12 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
 
   const isPersistenceSupported = IS_NATIVE || !linkingConfig.options.enabled;
 
-  const [isPersistedStateResolved, initialStateFromPersisted] = useThenable(
-    (): InitialState | undefined | Thenable<InitialState | undefined> => {
+  const [isPersistedStateResolved, restoredStateFromPersistor] = useThenable(
+    ():
+      | InitialState
+      | PersistedNavigationState
+      | undefined
+      | Thenable<InitialState | PersistedNavigationState | undefined> => {
       if (
         isPersistenceSupported === false ||
         rest.initialState != null ||
@@ -218,7 +259,7 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
 
       const parse = (
         serializedState: string | undefined
-      ): InitialState | undefined => {
+      ): InitialState | PersistedNavigationState | undefined => {
         if (serializedState == null) {
           return undefined;
         }
@@ -226,7 +267,7 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
         try {
           return persistor.parse
             ? persistor.parse(serializedState)
-            : JSON.parse(serializedState);
+            : (JSON.parse(serializedState) as InitialState);
         } catch (e) {
           console.error(PARSE_STATE_ERROR, e);
 
@@ -251,6 +292,66 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
       }
     }
   );
+
+  // Both sources are parsed first, and only combined into a single state
+  // after migration and recoverability validation succeed.
+  // The container therefore never commits a partially hydrated tree.
+  const hydration = React.useMemo(() => {
+    if (
+      rest.initialState != null ||
+      !isLinkStateResolved ||
+      !isPersistedStateResolved
+    ) {
+      return undefined;
+    }
+
+    return resolveInitialState({
+      linkState: initialStateFromLink,
+      persistedState: restoredStateFromPersistor,
+      config: linkingConfig.options.config,
+      persistor:
+        persistor == null
+          ? undefined
+          : {
+              ...(persistor.version !== undefined
+                ? { version: persistor.version }
+                : null),
+              ...(persistor.migrate !== undefined
+                ? { migrate: persistor.migrate }
+                : null),
+            },
+      fallbackRouteName,
+      usesCustomStateParser: linking?.getStateFromPath != null,
+    });
+  }, [
+    rest.initialState,
+    isLinkStateResolved,
+    isPersistedStateResolved,
+    initialStateFromLink,
+    restoredStateFromPersistor,
+    linkingConfig.options.config,
+    linking?.getStateFromPath,
+    persistor,
+    fallbackRouteName,
+  ]);
+
+  const onHydrationFailureRef = React.useRef(onHydrationFailure);
+
+  React.useEffect(() => {
+    onHydrationFailureRef.current = onHydrationFailure;
+  });
+
+  React.useEffect(() => {
+    if (hydration?.failure == null) {
+      return;
+    }
+
+    const { reason, cause } = hydration.failure;
+
+    console.error(HYDRATION_FAILURE_MESSAGES[reason], cause);
+
+    onHydrationFailureRef.current?.(reason, cause);
+  }, [hydration]);
 
   const onPersistState = (state: Readonly<NavigationState> | undefined) => {
     if (persistor == null) {
@@ -305,7 +406,7 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
 
   const isStateReady =
     rest.initialState != null ||
-    (isLinkStateResolved && isPersistedStateResolved);
+    (isLinkStateResolved && isPersistedStateResolved && hydration != null);
 
   if (!isStateReady) {
     return (
@@ -321,11 +422,7 @@ export function NavigationContainer<ParamList extends {} = RootParamList>({
         <BaseNavigationContainer
           {...rest}
           theme={theme}
-          initialState={
-            rest.initialState ??
-            initialStateFromLink ??
-            initialStateFromPersisted
-          }
+          initialState={rest.initialState ?? hydration?.state}
           onStateChange={(state) => {
             onStateChange?.(state);
             onPersistState(state);
