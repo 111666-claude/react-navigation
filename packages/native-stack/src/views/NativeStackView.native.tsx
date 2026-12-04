@@ -11,6 +11,7 @@ import {
   SafeAreaProviderCompat,
 } from '@react-navigation/elements/internal';
 import {
+  type NavigationAction,
   NavigationProvider,
   type ParamListBase,
   StackActions,
@@ -40,6 +41,10 @@ import type {
 } from '../types';
 import { debounce } from '../utils/debounce';
 import { getModalRouteKeys } from '../utils/getModalRoutesKeys';
+import {
+  RemovalStateMachine,
+  type RemovalTrigger,
+} from '../utils/removalStateMachine';
 import { AnimatedHeaderHeightContext } from '../utils/useAnimatedHeaderHeight';
 import { useDismissedRouteError } from '../utils/useDismissedRouteError';
 import { useInvalidPreventRemoveError } from '../utils/useInvalidPreventRemoveError';
@@ -62,6 +67,8 @@ type SceneViewProps = {
   stateKey: string;
   emit: NativeStackNavigationHelpers['emit'];
   dispatch: NativeStackNavigationHelpers['dispatch'];
+  getState: NativeStackNavigationHelpers['getState'];
+  removalCoordinator: RemovalStateMachine;
   setNextDismissedKey: (key: string) => void;
 };
 
@@ -89,9 +96,57 @@ const SceneView = React.memo(function SceneView({
   stateKey,
   emit,
   dispatch,
+  getState,
+  removalCoordinator,
   setNextDismissedKey,
 }: SceneViewProps) {
   const { route, navigation, options, render } = descriptor;
+
+  // Coordinates native removal reports (gesture, dismiss cancellation, header
+  // back) into a single cancellable session per dismissal. Duplicate reports
+  // for the same in-flight removal are coalesced so the business confirmation
+  // (`usePreventRemove` callback) is invoked at most once and repeated events
+  // can't chain-dismiss additional screens.
+  const requestRemoval = (input: {
+    trigger: RemovalTrigger;
+    dismissCount: number;
+    action: NavigationAction;
+  }) => {
+    const { session, shouldDispatch } = removalCoordinator.begin({
+      routeKey: route.key,
+      trigger: input.trigger,
+      dismissCount: input.dismissCount,
+      action: input.action,
+    });
+
+    if (!shouldDispatch) {
+      return;
+    }
+
+    try {
+      dispatch(session.action);
+    } catch (error) {
+      // Release the session on failure so a later removal request is still
+      // processed; re-throw to preserve the existing error behavior.
+      removalCoordinator.cancelRoute(route.key);
+      throw error;
+    }
+
+    const sourceRouteStillPresent = getState().routes.some(
+      (currentRoute) => currentRoute.key === route.key
+    );
+
+    removalCoordinator.settleDispatch(session.id, !sourceRouteStillPresent);
+  };
+
+  // If the screen is removed (or its navigator unmounts) while a confirmation
+  // is pending, cancel the session so it can't outlive the route or leave a
+  // locked half-updated coordinator.
+  React.useEffect(() => {
+    return () => {
+      removalCoordinator.cancelRoute(route.key);
+    };
+  }, [removalCoordinator, route.key]);
 
   const onWillDisappear = () => {
     emit({
@@ -130,32 +185,48 @@ const SceneView = React.memo(function SceneView({
       return;
     }
 
-    dispatch({
-      ...StackActions.dismiss(event.nativeEvent.dismissCount),
-      source: route.key,
-      target: stateKey,
+    requestRemoval({
+      trigger: 'dismissed',
+      dismissCount: event.nativeEvent.dismissCount,
+      action: {
+        ...StackActions.dismiss(event.nativeEvent.dismissCount),
+        source: route.key,
+        target: stateKey,
+      },
     });
 
     setNextDismissedKey(route.key);
   };
 
   const onHeaderBackButtonClicked = () => {
-    dispatch({
-      ...StackActions.pop(),
-      source: route.key,
-      target: stateKey,
+    requestRemoval({
+      trigger: 'headerBack',
+      dismissCount: 1,
+      action: {
+        ...StackActions.pop(),
+        source: route.key,
+        target: stateKey,
+      },
     });
   };
 
   const onNativeDismissCancelled: ScreenProps['onDismissed'] = (event) => {
-    dispatch({
-      ...StackActions.dismiss(event.nativeEvent.dismissCount),
-      source: route.key,
-      target: stateKey,
+    requestRemoval({
+      trigger: 'dismissCancelled',
+      dismissCount: event.nativeEvent.dismissCount,
+      action: {
+        ...StackActions.dismiss(event.nativeEvent.dismissCount),
+        source: route.key,
+        target: stateKey,
+      },
     });
   };
 
   const onGestureCancel = () => {
+    // The interactive back gesture was cancelled, so the pending removal for
+    // this screen is rejected and the native screen stays visible.
+    removalCoordinator.cancelRoute(route.key);
+
     emit({
       type: 'gestureCancel',
       target: route.key,
@@ -570,6 +641,26 @@ export function NativeStackView({ state, navigation, descriptors }: Props) {
 
   useInvalidPreventRemoveError(descriptors);
 
+  const removalCoordinatorRef = React.useRef<RemovalStateMachine | null>(null);
+
+  if (removalCoordinatorRef.current === null) {
+    removalCoordinatorRef.current = new RemovalStateMachine();
+  }
+
+  const removalCoordinator = removalCoordinatorRef.current;
+
+  // Resolve sessions whose confirmed removal landed in the navigation state.
+  React.useEffect(() => {
+    removalCoordinator.syncState(state.routes.map((route) => route.key));
+  }, [removalCoordinator, state]);
+
+  // Cancel any pending confirmation when the navigator itself is unmounted.
+  React.useEffect(() => {
+    return () => {
+      removalCoordinator.cancelAll();
+    };
+  }, [removalCoordinator]);
+
   const activeRoutes = state.routes.slice(0, state.index + 1);
   const modalRouteKeys = getModalRouteKeys(activeRoutes, descriptors);
 
@@ -627,6 +718,8 @@ export function NativeStackView({ state, navigation, descriptors }: Props) {
               stateKey={state.key}
               emit={navigation.emit}
               dispatch={navigation.dispatch}
+              getState={navigation.getState}
+              removalCoordinator={removalCoordinator}
               setNextDismissedKey={setNextDismissedKey}
             />
           );
