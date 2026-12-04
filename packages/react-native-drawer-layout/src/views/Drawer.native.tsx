@@ -240,6 +240,24 @@ export function Drawer({
 
   const animatingTo = useSharedValue<'open' | 'close' | null>(null);
 
+  // Monotonic token identifying the currently active open/close transaction.
+  // Every new gesture or programmatic toggle starts a new transaction, which
+  // aborts any callbacks (state notifications, transition events) scheduled by
+  // the previous one. This guarantees a single deterministic outcome even when
+  // gesture cancellation, navigation and the back button happen together.
+  const transactionId = useSharedValue(0);
+
+  // The open/close target mandated by navigation (the `open` prop), mirrored
+  // into a shared value so worklets can read the *latest* authority regardless
+  // of which render's closure they captured. When a gesture ends at the same
+  // time as a navigation change, this value wins over the gesture's own
+  // decision, keeping the visible drawer and the navigation state in sync.
+  const targetOpen = useSharedValue(open);
+
+  React.useLayoutEffect(() => {
+    targetOpen.set(open);
+  }, [open, targetOpen]);
+
   const toggleDrawer = React.useCallback(
     (open: boolean, velocity?: number) => {
       'worklet';
@@ -252,12 +270,23 @@ export function Drawer({
       const toValue = getDrawerTranslationX(open, containerWidth);
 
       if (translationX.get() === toValue) {
+        // Already at the requested position: nothing to animate. Don't start a
+        // new transaction here so we don't invalidate a spring that may still be
+        // settling onto this same value.
+        animatingTo.set(null);
+
         return;
       }
 
       if (animatingTo.get() === (open ? 'open' : 'close')) {
         return;
       }
+
+      // Begin a new transaction only once we're actually about to animate. Any
+      // spring still in flight is superseded, and its completion callback becomes
+      // a no-op thanks to the token check below.
+      const id = transactionId.get() + 1;
+      transactionId.set(id);
 
       if (velocity === undefined) {
         scheduleOnRN(onAnimationStart, open);
@@ -285,7 +314,19 @@ export function Drawer({
             reduceMotion: ReduceMotion.Never,
           },
           (finished) => {
+            // Ignore completion callbacks of animations that were superseded by a
+            // newer transaction (e.g. an interrupted/cancelled gesture). Only the
+            // latest transaction is allowed to settle the drawer state.
+            if (transactionId.get() !== id) {
+              return;
+            }
+
             animatingTo.set(null);
+
+            // Whether or not the spring reports completion, the drawer is now at
+            // the requested terminal value. Notify exactly once for this
+            // transaction so a failed/cancelled animation still reaches a safe,
+            // observable end state.
             scheduleOnRN(onAnimationEnd, open, finished);
           }
         )
@@ -305,6 +346,7 @@ export function Drawer({
       getDrawerTranslationX,
       translationX,
       animatingTo,
+      transactionId,
       onAnimationStart,
       onAnimationEnd,
       onOpenLatest,
@@ -315,6 +357,26 @@ export function Drawer({
   React.useLayoutEffect(() => {
     toggleDrawer(open);
   }, [animatingTo, open, toggleDrawer]);
+
+  // When the drawer leaves the screen (route navigation unmounts it), invalidate
+  // every pending transaction and stop any in-flight spring. This ensures no
+  // gesture or animation callback fires after the gesture listeners are gone, so
+  // leaving a route can't leave a half-updated drawer or dangling listeners.
+  React.useEffect(() => {
+    const transaction = transactionId;
+    const translation = translationX;
+    const gestureActive = isGestureActive;
+    const peeking = isPeeking;
+
+    return () => {
+      transaction.set(transaction.get() + 1);
+      cancelAnimation(translation);
+      gestureActive.set(false);
+      peeking.set(false);
+    };
+    // Only run on unmount: the shared values are stable for the component's life
+    // eslint-disable-next-line @eslint-react/exhaustive-deps
+  }, []);
 
   const panGestureConfig = React.useMemo(() => {
     const config: PanGestureConfig = {
@@ -403,14 +465,22 @@ export function Drawer({
 
         isGestureActive.set(false);
 
+        // The navigation-mandated target. It's read from a shared value rather
+        // than the `open` closure so that a navigation change happening during
+        // the gesture (route jump, back button) is always honored here.
+        const authoritativeOpen = targetOpen.get();
+
         if (event.canceled) {
-          toggleDrawer(open, event.velocityX);
+          // A cancelled gesture doesn't express any intent of its own: converge
+          // on the authoritative target so the drawer settles in exactly one
+          // place instead of remaining halfway open.
+          toggleDrawer(authoritativeOpen, event.velocityX);
           scheduleOnRN(onGestureAbort);
 
           return;
         }
 
-        const nextOpen =
+        const gestureOpen =
           (Math.abs(event.translationX) > SWIPE_MIN_OFFSET &&
             Math.abs(event.velocityX) > swipeMinVelocity) ||
           Math.abs(event.translationX) > swipeMinDistance
@@ -421,7 +491,12 @@ export function Drawer({
               : // If swiped to left, open the drawer, otherwise close it
                 (event.velocityX === 0 ? event.translationX : event.velocityX) <
                 0
-            : open;
+            : authoritativeOpen;
+
+        // If navigation changed the target while the gesture was active, the
+        // navigation's decision is authoritative and overrides the gesture.
+        const nextOpen =
+          authoritativeOpen !== open ? authoritativeOpen : gestureOpen;
 
         toggleDrawer(nextOpen, event.velocityX);
         scheduleOnRN(onGestureFinish);
@@ -460,6 +535,7 @@ export function Drawer({
     onGestureAbort,
     onGestureFinish,
     open,
+    targetOpen,
     swipeEnabled,
     swipeMinDistance,
     swipeMinVelocity,
